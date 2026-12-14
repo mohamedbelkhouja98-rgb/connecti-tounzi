@@ -1,10 +1,16 @@
+import json
+import logging
 import smtplib
 import ssl
+import urllib.error
+import urllib.request
 from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from pathlib import Path
 
 import matplotlib
+from django.conf import settings
 from django.core.paginator import Paginator
 
 matplotlib.use('Agg')
@@ -40,6 +46,7 @@ import matplotlib.pyplot as plt
 from collections import Counter
 import io
 import base64
+from django.db import transaction
 from django.db.models import Sum, Q
 
 from .models import Profile, Student, Teacher, Other, Question, Answer
@@ -80,32 +87,145 @@ def home(request):
 
 
 
-def send_email(sender_email, password, text_html, receiver_email, subject="Cprotect", image_paths=None):
-    message = MIMEMultipart("related")
-    message["Subject"] = subject
-    message["From"] = sender_email
-    message["To"] = receiver_email
+logger = logging.getLogger(__name__)
 
-    # Create the HTML part
-    part2 = MIMEText(text_html, "html")
-    message.attach(part2)
 
-    # Attach the images
-    if image_paths:
-        for i, image_path in enumerate(image_paths):
-            with open(image_path, 'rb') as img:
-                mime_image = MIMEImage(img.read())
-                mime_image.add_header('Content-ID', f'<image{i+1}>')
-                mime_image.add_header('Content-Disposition', 'inline', filename=f"image{i+1}.jpg")
+def _resolve_image_path(image_path):
+    """Resolve relative asset paths against BASE_DIR."""
+    path = Path(image_path)
+    return path if path.is_absolute() else Path(settings.BASE_DIR) / path
+
+
+def _load_inline_images(image_paths):
+    """Load existing inline images as (cid_id, filename, raw_bytes) tuples."""
+    images = []
+    for i, image_path in enumerate(image_paths or []):
+        resolved = _resolve_image_path(image_path)
+        if resolved.is_file():
+            images.append((f"image{i + 1}", f"image{i + 1}{resolved.suffix or '.jpg'}", resolved.read_bytes()))
+    return images
+
+
+def _post_email_api(url, payload, headers, timeout):
+    """Send a JSON email payload over HTTPS with a bounded timeout."""
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return 200 <= resp.status < 300
+
+
+def send_email(sender_email=None, password=None, text_html="", receiver_email="", subject="Cprotect", image_paths=None):
+    """Send an HTML email via HTTPS API (Resend, Brevo, SendGrid) or optional SMTP."""
+    timeout = getattr(settings, "EMAIL_TIMEOUT", 10)
+    from_email = sender_email or getattr(settings, "DEFAULT_FROM_EMAIL", "") or getattr(settings, "EMAIL_HOST_USER", "")
+    inline_images = _load_inline_images(image_paths)
+
+    resend_key = getattr(settings, "RESEND_API_KEY", "")
+    brevo_key = getattr(settings, "BREVO_API_KEY", "")
+    sendgrid_key = getattr(settings, "SENDGRID_API_KEY", "")
+
+    try:
+        if resend_key:
+            payload = {
+                "from": from_email or "Connecti-Tounzi <onboarding@resend.dev>",
+                "to": [receiver_email],
+                "subject": subject,
+                "html": text_html,
+            }
+            if inline_images:
+                payload["attachments"] = [
+                    {
+                        "filename": filename,
+                        "content": base64.b64encode(raw).decode("ascii"),
+                        "content_id": cid,
+                    }
+                    for cid, filename, raw in inline_images
+                ]
+            return _post_email_api(
+                "https://api.resend.com/emails",
+                payload,
+                {
+                    "Authorization": f"Bearer {resend_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "connecti-tounzi/1.0",
+                },
+                timeout,
+            )
+
+        if brevo_key:
+            if not from_email:
+                logger.warning("BREVO_API_KEY is set but DEFAULT_FROM_EMAIL is empty.")
+                return False
+            payload = {
+                "sender": {"email": from_email},
+                "to": [{"email": receiver_email}],
+                "subject": subject,
+                "htmlContent": text_html,
+            }
+            return _post_email_api(
+                "https://api.brevo.com/v3/smtp/email",
+                payload,
+                {
+                    "api-key": brevo_key,
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                timeout,
+            )
+
+        if sendgrid_key:
+            if not from_email:
+                logger.warning("SENDGRID_API_KEY is set but DEFAULT_FROM_EMAIL is empty.")
+                return False
+            payload = {
+                "personalizations": [{"to": [{"email": receiver_email}]}],
+                "from": {"email": from_email},
+                "subject": subject,
+                "content": [{"type": "text/html", "value": text_html}],
+            }
+            return _post_email_api(
+                "https://api.sendgrid.com/v3/mail/send",
+                payload,
+                {
+                    "Authorization": f"Bearer {sendgrid_key}",
+                    "Content-Type": "application/json",
+                },
+                timeout,
+            )
+
+        smtp_user = sender_email or getattr(settings, "EMAIL_HOST_USER", "")
+        smtp_password = password or getattr(settings, "EMAIL_HOST_PASSWORD", "")
+        if getattr(settings, "EMAIL_USE_SMTP", False) and smtp_user and smtp_password:
+            message = MIMEMultipart("related")
+            message["Subject"] = subject
+            message["From"] = smtp_user
+            message["To"] = receiver_email
+            message.attach(MIMEText(text_html, "html"))
+
+            for cid, filename, raw in inline_images:
+                mime_image = MIMEImage(raw)
+                mime_image.add_header("Content-ID", f"<{cid}>")
+                mime_image.add_header("Content-Disposition", "inline", filename=filename)
                 message.attach(mime_image)
 
-    # Create secure connection with server and send email
-    context = ssl.create_default_context()
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=context) as server:
-        server.login(sender_email, password)
-        server.sendmail(sender_email, receiver_email, message.as_string())
+            context = ssl.create_default_context()
+            smtp_host = getattr(settings, "EMAIL_HOST", "smtp.gmail.com")
+            with smtplib.SMTP_SSL(smtp_host, 465, context=context, timeout=timeout) as server:
+                server.login(smtp_user, smtp_password)
+                server.sendmail(smtp_user, receiver_email, message.as_string())
+            return True
 
-def send_verification_email(user, sender_email, password, request):
+        logger.warning(
+            "Email not sent to %s: configure RESEND_API_KEY, BREVO_API_KEY, SENDGRID_API_KEY, or EMAIL_USE_SMTP=True.",
+            receiver_email,
+        )
+        return False
+    except (urllib.error.URLError, urllib.error.HTTPError, smtplib.SMTPException, TimeoutError, OSError) as exc:
+        logger.exception("Failed to send email to %s: %s", receiver_email, exc)
+        return False
+
+
+def send_verification_email(user, sender_email=None, password=None, request=None):
     token = default_token_generator.make_token(user)
     uid = urlsafe_base64_encode(smart_bytes(user.pk))
     verification_url = f"{request.scheme}://{request.get_host()}/verify/{uid}/{token}"
@@ -128,24 +248,25 @@ def send_verification_email(user, sender_email, password, request):
     ]
 
     # Send the verification email
-    send_email(sender_email, password, message, user.email, subject="Email Verification", image_paths=image_paths)
+    return send_email(sender_email, password, message, user.email, subject="Email Verification", image_paths=image_paths)
+
 
 def signup(request):
     if request.method == "POST":
         # Retrieve form data
-        username = request.POST['username']
-        fname = request.POST['fname']
-        lname = request.POST['lname']
-        email = request.POST['email']
-        pass1 = request.POST['pass1']
-        pass2 = request.POST['pass2']
+        username = request.POST.get('username', '').strip()
+        fname = request.POST.get('fname', '').strip()
+        lname = request.POST.get('lname', '').strip()
+        email = request.POST.get('email', '').strip()
+        pass1 = request.POST.get('pass1', '')
+        pass2 = request.POST.get('pass2', '')
         photo_profil = request.FILES.getlist('file')
-        statut = request.POST['statut']
+        statut = request.POST.get('statut', '')
         profession = request.POST.get('profession')
 
-        if User.objects.filter(username=username):
+        if User.objects.filter(username=username).exists():
             messages.error(request, "Username already exists! Please try another username.")
-        elif User.objects.filter(email=email):
+        elif User.objects.filter(email=email).exists():
             messages.error(request, "Email already registered!")
         elif len(username) > 10:
             messages.error(request, "Username must be under 10 characters!")
@@ -154,57 +275,64 @@ def signup(request):
         elif not username.isalnum():
             messages.error(request, "Username must be alphanumeric!")
         else:
-            # Create user
-            myuser = User.objects.create_user(username, email, pass1)
-            myuser.first_name = fname
-            myuser.last_name = lname
-            myuser.save()
+            with transaction.atomic():
+                # Create user
+                myuser = User.objects.create_user(username, email, pass1)
+                myuser.first_name = fname
+                myuser.last_name = lname
+                myuser.save()
 
-            # Create or update profile
-            profile, created = Profile.objects.get_or_create(user=myuser)
-            profile.statut = statut
-            if photo_profil:
-                profile.photo_profil = photo_profil[0]
+                # Create or update profile
+                profile, _ = Profile.objects.get_or_create(user=myuser)
+                profile.statut = statut
+                if photo_profil:
+                    profile.photo_profil = photo_profil[0]
 
-            if statut == 'student':
-                student = Student.objects.create(profile=profile)
-                student.date_birth = request.POST['birthDateStudent']
-                student.registration_num = request.POST['num_inscri']
-                student.date_inscri = request.POST['InscriDate']
-                student.filiere = request.POST['filiere']
-                student.classe = request.POST['classe']
-                student.group = request.POST['group']
-                student.save()
-            elif statut == 'teacher':
-                teacher = Teacher.objects.create(profile=profile)
-                teacher.date_birth = request.POST['birthDateTeacher']
-                teacher.speciality = request.POST['speciality']
-                teacher.subjects_taught = request.POST['Subjects_taught']
-                teacher.save()
-            else:
-                other = Other.objects.create(profile=profile)
-                other.profession = profession
-                if profession == 'etudiant_etrange':
-                    other.institution_student = request.POST['institution_student']
-                    other.university_student = request.POST['university_student']
-                elif profession == 'prof_etrange':
-                    other.institution_teacher = request.POST['institution_teacher']
-                    other.university_teacher = request.POST['university_teacher']
-                elif profession == 'diplome':
-                    other.diploma = request.POST['diplome']
+                if statut == 'student':
+                    student = Student.objects.create(profile=profile)
+                    student.date_birth = request.POST.get('birthDateStudent') or None
+                    student.registration_num = request.POST.get('num_inscri', '')
+                    student.date_inscri = request.POST.get('InscriDate') or None
+                    student.filiere = request.POST.get('filiere', '')
+                    student.classe = request.POST.get('classe', '')
+                    student.group = request.POST.get('group', '')
+                    student.save()
+                elif statut == 'teacher':
+                    teacher = Teacher.objects.create(profile=profile)
+                    teacher.date_birth = request.POST.get('birthDateTeacher') or None
+                    teacher.speciality = request.POST.get('speciality', '')
+                    teacher.subjects_taught = request.POST.get('Subjects_taught', '')
+                    teacher.save()
                 else:
-                    other.job = request.POST['job']
-                other.save()
+                    other = Other.objects.create(profile=profile)
+                    other.profession = profession
+                    if profession == 'etudiant_etrange':
+                        other.institution_student = request.POST.get('institution_student', '')
+                        other.university_student = request.POST.get('university_student', '')
+                    elif profession == 'prof_etrange':
+                        other.institution_teacher = request.POST.get('institution_teacher', '')
+                        other.university_teacher = request.POST.get('university_teacher', '')
+                    elif profession == 'diplome':
+                        other.diploma = request.POST.get('diplome', '')
+                    else:
+                        other.job = request.POST.get('job', '')
+                    other.save()
 
-            profile.save()
-            # Send verification email
-            sender_email = 'raidasiala1@gmail.com'  # Replace with your sender email address
-            password = 'izqk rgzo qjqn litu'  # Replace with your email account password
-            send_verification_email(myuser, sender_email, password, request)
+                profile.save()
 
-            messages.success(request,
-                             f"Hello {username}, your account has been successfully created. Please check your email to verify your account.")
-            return render(request, "wait.html")
+            email_sent = send_verification_email(myuser, request=request)
+            if email_sent:
+                messages.success(
+                    request,
+                    f"Hello {username}, your account has been successfully created. Please check your email to verify your account.",
+                )
+                return render(request, "wait.html")
+
+            messages.success(
+                request,
+                f"Hello {username}, your account has been created! You can sign in now.",
+            )
+            return redirect('signin')
 
     return render(request, "signup.html")
 
@@ -954,10 +1082,10 @@ def update_password(request, uidb64=None, token=None):
 
 
 
-def send_reset_password_email(user, sender_email, password, request):
+def send_reset_password_email(user, sender_email=None, password=None, request=None):
     token = default_token_generator.make_token(user)
     uidb64 = urlsafe_base64_encode(force_bytes(user.pk))
-    reset_url =  f"{request.scheme}://{request.get_host()}/update_password/{uidb64}/{token}"
+    reset_url = f"{request.scheme}://{request.get_host()}/update_password/{uidb64}/{token}"
 
     # Custom message for the email
     custom_message = (f"Hello {user.username}🤗, "
@@ -975,20 +1103,23 @@ def send_reset_password_email(user, sender_email, password, request):
         'static/img/undraw_online_ad_re_ol62.jpg'
     ]
 
-    # Send the verification email
-    send_email(sender_email, password, message, user.email, subject="Email Verification", image_paths=image_paths)
+    # Send the reset password email
+    return send_email(sender_email, password, message, user.email, subject="Reset Password", image_paths=image_paths)
 
 def forgot_password(request):
     if request.method == 'POST':
         # Assuming your form field is named 'email'
-        email = request.POST.get('email')
+        email = request.POST.get('email', '').strip()
         try:
             user = User.objects.get(email=email)
-            sender_email = 'raidasiala1@gmail.com'
-            email_password = 'izqk rgzo qjqn litu'  # Replace with your email password
-            send_reset_password_email(user, sender_email, email_password, request)
+            sent = send_reset_password_email(user, request=request)
+            if sent:
+                messages.success(request, "Password reset instructions have been sent to your email.")
+            else:
+                messages.error(request, "Unable to send reset email right now. Please try again later.")
             return redirect('forgot_password')
         except User.DoesNotExist:
+            messages.success(request, "If an account with that email exists, reset instructions have been sent.")
             return redirect('forgot_password')
     return render(request, 'forgot_password.html')
 

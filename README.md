@@ -100,9 +100,13 @@ connecti-tounzi/
 | `DEBUG` | Enable debug mode (`True` / `False`) | `True` locally, `False` on Railway |
 | `ALLOWED_HOSTS` | Comma-separated allowed hosts | `*` |
 | `CSRF_TRUSTED_ORIGINS` | Comma-separated trusted origins | `https://*.up.railway.app,https://*.railway.app` |
-| `EMAIL_HOST_USER` | SMTP username for verification/reset emails | Configured default |
-| `EMAIL_HOST_PASSWORD` | SMTP app password | Configured default |
-| `DEFAULT_FROM_EMAIL` | Sender email address | Configured default |
+| `RESEND_API_KEY` | Resend API key for HTTPS email delivery (recommended on Railway) | `""` |
+| `BREVO_API_KEY` | Brevo API key (alternative HTTPS email provider) | `""` |
+| `SENDGRID_API_KEY` | SendGrid API key (alternative HTTPS email provider) | `""` |
+| `DEFAULT_FROM_EMAIL` | Sender email address (e.g. `onboarding@resend.dev`) | `""` |
+| `EMAIL_USE_SMTP` | Enable SMTP fallback instead of HTTPS API (`True` / `False`) | `False` |
+| `EMAIL_HOST_USER` | SMTP username (if `EMAIL_USE_SMTP=True`) | `""` |
+| `EMAIL_HOST_PASSWORD` | SMTP password (if `EMAIL_USE_SMTP=True`) | `""` |
 
 ---
 
